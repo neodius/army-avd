@@ -327,6 +327,10 @@ def build_cmd(binp, rdpw, kv, kbd_pipe=None):
 CTL = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / APP
 INTENT = CTL / "intent"
 KBD_PIPE = CTL / "kbd.fifo"
+# The menu's "Release keyboard" flips this Hyprland option, which makes Hyprland ignore the
+# session's request to block its shortcuts. We restore the user's value when a session ends.
+GRAB_OPT = "binds:disable_keybind_grabbing"
+GRAB_ORIG = CTL / "kbd-grab-orig"  # "true"/"false": the user's value, read by the menu
 # The SDL client gained /kbd:pipe (type text into the session) in FreeRDP 3.34.
 KBD_PIPE_MIN = (3, 34, 0)
 
@@ -361,6 +365,11 @@ def run_session(binp, log, use_pipe):
         except FileNotFoundError:
             pass
     cmd = build_cmd(binp, rdpw, kv, KBD_PIPE if use_pipe else None)
+    grab_orig = grab_bypass_get()
+    try:
+        GRAB_ORIG.write_text("" if grab_orig is None else str(grab_orig).lower())
+    except OSError:
+        pass
     log.write(f"\n[{APP}] {time.strftime('%Y-%m-%d %H:%M:%S')} starting session\n$ " + " ".join(cmd) + "\n")
     log.flush()
 
@@ -421,7 +430,9 @@ def run_session(binp, log, use_pipe):
         if menu and menu.poll() is None:
             menu.terminate()
         os.close(master)
-        for f in (rdpw, KBD_PIPE):
+        if grab_orig is not None and grab_bypass_get() != grab_orig:
+            grab_bypass_set(grab_orig)  # undo "Release keyboard"
+        for f in (rdpw, KBD_PIPE, GRAB_ORIG):
             try:
                 os.unlink(f)
             except OSError:
@@ -429,6 +440,24 @@ def run_session(binp, log, use_pipe):
         log.write(f"\n[{APP}] FreeRDP exited with {rc}\n")
         log.flush()
     return rc
+
+
+def grab_bypass_get():
+    """Current value of GRAB_OPT, or None outside Hyprland."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    try:
+        out = subprocess.run(["hyprctl", "getoption", GRAB_OPT, "-j"], capture_output=True, text=True,
+                             timeout=3).stdout
+        return bool(json.loads(out).get("bool"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def grab_bypass_set(value):
+    subprocess.run(["hyprctl", "eval", f"hl.config({{ binds = {{ disable_keybind_grabbing = "
+                                       f"{'true' if value else 'false'} }} }})"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def read_intent():

@@ -57,6 +57,7 @@ While connected, a small **AVD ▾** tab sits at the top-left corner of the sess
 
 - **Windowed / Fullscreen**: switch view (works even while the session has grabbed the keyboard, which blocks Hyprland shortcuts)
 - **Floating / Pin to all**: float the window, and pin a floating window to every workspace
+- **Release keyboard / Capture keyboard**: by default the session captures the keyboard, so Hyprland shortcuts (Super+…) don't work over it. Release it to use them; keys that aren't Hyprland shortcuts still go to Windows. The tab shows **⌨ released** meanwhile. It works by switching Hyprland's `binds:disable_keybind_grabbing` on, which is global while released, and the launcher restores your setting when the session ends. (FreeRDP's own Right Shift+G hotkey also toggles capture, but only from a real keyboard.)
 - **Move to workspace 1–9**, and **Move to monitor** when more than one is connected
 - **Type clipboard**: types the local clipboard text into the session as keystrokes, for login screens and fields that block paste. Click again to stop. Limited to 10,000 characters.
 - **Send Ctrl+Alt+Del**: sends Ctrl+Alt+End, RDP's equivalent

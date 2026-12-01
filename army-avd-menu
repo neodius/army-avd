@@ -7,8 +7,9 @@ surface, it works while FreeRDP has grabbed the keyboard (which blocks Hyprland 
 
 Usage: army-avd-menu FREERDP_PID [CONTROL_DIR]
 
-CONTROL_DIR (from the launcher) receives an "intent" file (reconnect/disconnect) and may
-hold FreeRDP's keyboard pipe "kbd.fifo" (FreeRDP >= 3.34) for typing text.
+CONTROL_DIR (from the launcher) receives an "intent" file (reconnect/disconnect), holds
+"kbd-grab-orig" (the user's binds:disable_keybind_grabbing value, which the launcher restores)
+and may hold FreeRDP's keyboard pipe "kbd.fifo" (FreeRDP >= 3.34) for typing text.
 """
 import ctypes
 import json
@@ -83,6 +84,37 @@ def hypr_batch(luas):
         return b"error" not in out.lower()
     except OSError:
         return False
+
+
+def hypr_raw(cmd):
+    path = _sock_path()
+    if not path:
+        return ""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(path)
+            s.sendall(cmd.encode())
+            out = b""
+            while chunk := s.recv(65536):
+                out += chunk
+        return out.decode(errors="replace")
+    except OSError:
+        return ""
+
+
+GRAB_OPT = "binds:disable_keybind_grabbing"
+
+
+def grab_bypass():
+    try:
+        return bool(json.loads(hypr_raw(f"j/getoption {GRAB_OPT}")).get("bool"))
+    except ValueError:
+        return None
+
+
+def set_grab_bypass(value):
+    hypr_raw(f"eval hl.config({{ binds = {{ disable_keybind_grabbing = {'true' if value else 'false'} }} }})")
 
 
 def dispatch(lua):
@@ -277,6 +309,10 @@ class Menu(Gtk.Application):
         row.append(self.b_float)
         row.append(self.b_pin)
         p.append(row)
+        self.b_kbd = self.button("Release keyboard", self.toggle_grab)
+        self.b_kbd.set_tooltip_text("While released, Hyprland shortcuts (Super+…) work over the session; "
+                                    "keys that aren't Hyprland shortcuts still go to Windows.")
+        p.append(self.b_kbd)
 
         self.section(p, "Move to workspace")
         grid = Gtk.Box(spacing=3, homogeneous=True)
@@ -358,6 +394,7 @@ class Menu(Gtk.Application):
             return True
         self.place(c, mon)
         self.refresh(c, mon)
+        self.refresh_grab()
         return True
 
     def place(self, c, mon):
@@ -405,6 +442,30 @@ class Menu(Gtk.Application):
             out.append(ch)
             ch = ch.get_next_sibling()
         return out
+
+    def grab_orig(self):
+        try:
+            with open(os.path.join(self.ctl, "kbd-grab-orig")) as f:
+                return f.read().strip()
+        except (OSError, TypeError):
+            return ""
+
+    def refresh_grab(self):
+        # Only offer the toggle when Hyprland normally honors the session's keyboard capture.
+        usable = self.grab_orig() == "false"
+        self.b_kbd.set_visible(usable)
+        released = usable and bool(grab_bypass())
+        self.b_kbd.set_label("Capture keyboard" if released else "Release keyboard")
+        (self.b_kbd.add_css_class if released else self.b_kbd.remove_css_class)("on")
+        self.tab.set_label("AVD ▾ ⌨ released" if released else "AVD ▾")
+
+    def toggle_grab(self):
+        # Hyprland's binds:disable_keybind_grabbing makes it ignore the session's request to
+        # block shortcuts. The launcher restores the user's value when the session ends.
+        if self.grab_orig() != "false":
+            return
+        set_grab_bypass(not grab_bypass())
+        self.refresh_grab()
 
     def tick(self):
         s = int(time.time() - self.started)

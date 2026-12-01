@@ -1,6 +1,6 @@
 # Maintainer: neodius
 pkgname=army-avd
-pkgver=0.3.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc="Unofficial Linux launcher for Army Remote Workspace (AVD on Azure Government) with CAC passthrough"
 url='https://github.com/neodius/army-avd'

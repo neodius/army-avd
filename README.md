@@ -1,5 +1,7 @@
 # army-avd
 
+> **Built for [Omarchy](https://omarchy.org) / [Hyprland](https://hyprland.org) on Arch Linux.** The connection, CAC passthrough and reconnect prompt should work on any Linux desktop (untested), but the session menu (view controls, Type clipboard, Release keyboard, Reconnect/Disconnect buttons) only runs on Hyprland. See [Desktop support](#desktop-support).
+
 Unofficial Linux client for **Army Remote Workspace** (Army Azure Virtual Desktop, hosted in Azure Government), with **CAC passthrough** into the Windows session.
 
 Microsoft ships no Windows App for Linux, and the browser web client cannot redirect a smart card into the session, so CAC-protected sites, signing and S/MIME inside the desktop don't work there. `army-avd` uses [FreeRDP 3](https://www.freerdp.com/) instead: it signs you in to Entra ID with your CAC in a dedicated Chrome window and redirects your local card reader into Windows.
@@ -13,9 +15,35 @@ Microsoft ships no Windows App for Linux, and the browser web client cannot redi
 3. The card is read by Chrome through OpenSC in `~/.pki/nssdb`; FreeRDP redirects the reader over PC/SC (`/smartcard`), so Windows sees it as a local smart card.
 4. The gateway TLS certificate is verified against the system CA store and pinned for FreeRDP (`/cert:fingerprint:sha256:…`) instead of using `/cert:ignore`.
 
+## Desktop support
+
+`army-avd` is developed and tested on **Omarchy (Hyprland 0.56, Wayland) on Arch Linux**. Hyprland is what the session menu is built on, so that's the supported setup.
+
+| | Hyprland | Other Linux desktops (GNOME, KDE, Sway, X11, …) |
+|---|---|---|
+| Connect, CAC sign-in, CAC inside the session | ✅ | ✅ expected, not tested |
+| Reconnect prompt after a dropped session | ✅ | ✅ expected, not tested |
+| Session menu: Windowed / Fullscreen, Floating, Pin, Move to workspace or monitor | ✅ | ❌ |
+| Type clipboard, Send Ctrl+Alt+Del, Reconnect / Disconnect buttons | ✅ | ❌ |
+| Release keyboard (Hyprland shortcuts over the session) | ✅ | ❌ |
+| Follows the Omarchy theme | ✅ (Omarchy) | ❌ |
+
+Why: the menu is a Hyprland overlay (gtk4-layer-shell) that moves and resizes the session window, types keys, and changes keyboard capture through Hyprland's IPC (`hyprctl`). Off Hyprland the launcher simply doesn't start it; nothing else changes.
+
+Without the menu you can still use FreeRDP's own hotkeys from your physical keyboard (modifier: **Right Shift**):
+
+| Keys | Action |
+|---|---|
+| Right Shift+Enter | Toggle fullscreen |
+| Right Shift+G | Toggle keyboard capture |
+| Right Shift+D | Disconnect |
+| Right Shift+M | Minimize |
+
+Packaging is Arch-only (`PKGBUILD`). The scripts themselves are plain Python and should run elsewhere with the same dependencies, but that isn't tested.
+
 ## Requirements
 
-- Arch Linux (built and tested on Omarchy / Hyprland)
+- Arch Linux with Hyprland for the full experience (built and tested on Omarchy); see [Desktop support](#desktop-support)
 - `freerdp` ≥ 3.16 built with `WITH_AAD` and `WITH_PCSC` (Arch's `extra/freerdp` is)
 - `pcsclite`, `ccid`, `opensc`, `nss`, a CAC reader, and `pcscd.socket` enabled
 - `python-gobject`, `gtk4`, `gtk4-layer-shell`, `wl-clipboard` for the session menu (Hyprland)
@@ -51,7 +79,7 @@ This installs `/usr/bin/army-avd` and an **Army Remote Workspace** entry in your
 
 Launch **Army Remote Workspace** from the app launcher, or run `army-avd`. Pick your **PIV Authentication** certificate and enter your PIN when asked (twice). Inside the session, `certutil -scinfo` should show your CAC.
 
-### Session menu (Hyprland)
+### Session menu (Hyprland only)
 
 While connected, a small **AVD ▾** tab sits at the top-left corner of the session window. Hover it to open the menu:
 

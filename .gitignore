@@ -1,0 +1,9 @@
+# makepkg output
+src/
+pkg/
+*.pkg.tar.*
+
+# never commit connection profiles
+*.rdpw
+*.rdp
+__pycache__/

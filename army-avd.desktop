@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=Army Remote Workspace
+GenericName=Remote Desktop
+Comment=Connect to Army Azure Virtual Desktop with CAC passthrough
+Exec=army-avd
+Icon=army-avd
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=AVD;Azure;Virtual Desktop;Army;CAC;RDP;
+StartupWMClass=com.freerdp.client.sdl3
+Actions=import;webclient;doctor;
+
+[Desktop Action import]
+Name=Import .rdpw profile
+Exec=army-avd import
+
+[Desktop Action webclient]
+Name=Open web client
+Exec=army-avd webclient
+
+[Desktop Action doctor]
+Name=Check setup (doctor)
+Exec=xdg-terminal-exec army-avd doctor-wait

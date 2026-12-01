@@ -1,0 +1,74 @@
+# army-avd
+
+Unofficial Linux client for **Army Remote Workspace** (Army Azure Virtual Desktop, hosted in Azure Government), with **CAC passthrough** into the Windows session.
+
+Microsoft ships no Windows App for Linux, and the browser web client cannot redirect a smart card into the session, so CAC-protected sites, signing and S/MIME inside the desktop don't work there. `army-avd` uses [FreeRDP 3](https://www.freerdp.com/) instead: it signs you in to Entra ID with your CAC in a dedicated Chrome window and redirects your local card reader into Windows.
+
+> **Not an official Army or Microsoft product.** Check with your ISSM / cybersecurity office before using it for work.
+
+## How it works
+
+1. FreeRDP connects to the AVD ARM gateway (`*.wvd.azure.us`) with Entra ID auth (`/sec:aad`) against `login.microsoftonline.us`.
+2. When FreeRDP prints its `Browse to:` sign-in URL, the launcher checks the host is `login.microsoftonline.us`, opens it in a dedicated Chrome app window (driven over `--remote-debugging-pipe`, so no TCP port is opened), captures the `nativeclient` redirect and feeds it back to FreeRDP. This happens twice: once for the gateway, once for the session host.
+3. The card is read by Chrome through OpenSC in `~/.pki/nssdb`; FreeRDP redirects the reader over PC/SC (`/smartcard`), so Windows sees it as a local smart card.
+4. The gateway TLS certificate is verified against the system CA store and pinned for FreeRDP (`/cert:fingerprint:sha256:…`) instead of using `/cert:ignore`.
+
+## Requirements
+
+- Arch Linux (built and tested on Omarchy / Hyprland)
+- `freerdp` ≥ 3.16 built with `WITH_AAD` and `WITH_PCSC` (Arch's `extra/freerdp` is)
+- `pcsclite`, `ccid`, `opensc`, `nss`, a CAC reader, and `pcscd.socket` enabled
+- Native Google Chrome or Chromium (not Flatpak/Snap) with OpenSC registered in NSS:
+  ```bash
+  modutil -dbdir sql:$HOME/.pki/nssdb -add OpenSC -libfile /usr/lib/opensc-pkcs11.so
+  ```
+- An active Army Remote Workspace (AVD) account
+
+## Install
+
+```bash
+git clone https://github.com/neodius/army-avd.git
+cd army-avd
+makepkg -si
+```
+
+This installs `/usr/bin/army-avd` and an **Army Remote Workspace** entry in your app launcher.
+
+## Setup
+
+1. Download your desktop's connection profile. On a device that can sign in to the web client (`army-avd webclient` opens it), sign in, open **Settings (gear)**, turn on **Download the rdp file**, then click your desktop tile. You get a file like `Army Desktop.rdpw`.
+2. Import it (validated: must be an ARM profile with an `*.wvd.azure.us` gateway; stored at `~/.config/army-avd/profile.rdpw`, mode 0600):
+   ```bash
+   army-avd import "$HOME/Downloads/Army Desktop.rdpw"
+   ```
+3. Check everything:
+   ```bash
+   army-avd doctor
+   ```
+
+## Use
+
+Launch **Army Remote Workspace** from the app launcher, or run `army-avd`. Pick your **PIV Authentication** certificate and enter your PIN when asked (twice). Inside the session, `certutil -scinfo` should show your CAC.
+
+| Command | What it does |
+|---|---|
+| `army-avd` | Connect |
+| `army-avd import [FILE]` | Import a `.rdpw` profile (file picker if no FILE) |
+| `army-avd doctor` | Check reader, card, FreeRDP build, browser, profile |
+| `army-avd webclient` | Open the Azure Government web client |
+
+Extra FreeRDP arguments go one per line in `~/.config/army-avd/freerdp-args`. A `/azure:` or `/cert:` line there replaces the built-in one. The last session's log is `~/.local/state/army-avd/last.log`.
+
+## Troubleshooting
+
+- **AADSTS 53003 (blocked by Conditional Access)**: check whether the official client on another device fails too. In our case it was the AVD account itself, fixed by re-onboarding.
+- **`aad-auth-helper: no helper application detected`** in the output is harmless; FreeRDP falls back to the redirect-URL flow the launcher handles.
+- **Sign-in behavior changes between FreeRDP releases**: re-test after upgrading `freerdp`.
+
+## Credits
+
+The Azure Government endpoints and FreeRDP options follow the work in [Athesias/eitaas-vdi-linux](https://github.com/Athesias/eitaas-vdi-linux) (MIT) and [FreeRDP issue #10656](https://github.com/FreeRDP/FreeRDP/issues/10656).
+
+## License
+
+MIT

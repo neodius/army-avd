@@ -321,6 +321,20 @@ def build_cmd(binp, rdpw, kv):
     return cmd + extra
 
 
+def start_menu(pid):
+    """Start the auto-hiding session menu (Hyprland only). Set ARMY_AVD_NO_MENU=1 to skip."""
+    if os.environ.get("ARMY_AVD_NO_MENU") or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    here = Path(__file__).resolve().parent
+    for cand in (here / "army-avd-menu", Path("/usr/lib/army-avd/army-avd-menu")):
+        if cand.exists():
+            STATE.mkdir(parents=True, exist_ok=True)
+            with open(STATE / "menu.log", "w") as err:
+                return subprocess.Popen([sys.executable, str(cand), str(pid)], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+    return None
+
+
 def cmd_connect():
     binp = freerdp_bin()
     if not binp:
@@ -341,6 +355,7 @@ def cmd_connect():
     termios.tcsetattr(slave, termios.TCSANOW, attrs)
     proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True)
     os.close(slave)
+    menu = start_menu(proc.pid)
     browser = SignInBrowser()
     pending = b""
     try:
@@ -386,6 +401,8 @@ def cmd_connect():
     finally:
         browser.close()
         rc = proc.wait()
+        if menu and menu.poll() is None:
+            menu.terminate()
         os.close(master)
         try:
             os.unlink(rdpw)

@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""army-avd-menu: auto-hiding session menu for the army-avd FreeRDP window (Hyprland).
+
+A small tab sits at the top-left corner of the session window on Hyprland's overlay
+layer, above fullscreen windows. Hovering it opens the menu. Because the menu is its own
+surface, it works while FreeRDP has grabbed the keyboard (which blocks Hyprland binds).
+
+Usage: army-avd-menu FREERDP_PID
+"""
+import ctypes
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+# gtk4-layer-shell must be loaded before libwayland-client (i.e. before Gtk).
+ctypes.CDLL("libgtk4-layer-shell.so")
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gtk4LayerShell as LS  # noqa: E402
+
+POLL_MS = 400
+COLLAPSE_MS = 450
+THEME = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
+THEME_GEN = Path.home() / ".local/state/omarchy/current/theme.generation"
+DEFAULT_COLORS = {"accent": "#7aa2f7", "background": "#1a1b26", "foreground": "#c0caf5",
+                  "lighter_bg": "#24283b", "red": "#f7768e"}
+WORKSPACES = range(1, 10)
+
+
+# ---------------------------------------------------------------- Hyprland IPC
+def _sock_path():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    run = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return f"{run}/hypr/{sig}/.socket.sock" if sig else None
+
+
+def hypr_json(what):
+    path = _sock_path()
+    if not path:
+        return []
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            s.connect(path)
+            s.sendall(f"j/{what}".encode())
+            data = b""
+            while chunk := s.recv(65536):
+                data += chunk
+        return json.loads(data)
+    except (OSError, ValueError):
+        return []
+
+
+def dispatch(lua):
+    subprocess.run(["hyprctl", "dispatch", lua], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+SAFE = re.compile(r"^[A-Za-z0-9_:.+-]+$")
+
+
+def q(s):
+    s = str(s)
+    if not SAFE.match(s):
+        raise ValueError(f"unsafe value for Hyprland: {s!r}")
+    return f'"{s}"'
+
+
+# ---------------------------------------------------------------- theme
+def load_colors():
+    c = dict(DEFAULT_COLORS)
+    try:
+        with open(THEME, "rb") as f:
+            t = tomllib.load(f)
+        for k in c:
+            v = t.get(k) or (t.get("color1") if k == "red" else None)
+            if isinstance(v, str) and re.match(r"^#[0-9a-fA-F]{6}$", v):
+                c[k] = v
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
+    return c
+
+
+def css_for(c):
+    return f"""
+    window.avdmenu {{ background: transparent; }}
+    .tab {{
+      background: alpha({c['background']}, 0.75); color: {c['foreground']};
+      border: 1px solid alpha({c['accent']}, 0.6); border-top: none;
+      border-radius: 0 0 8px 8px; padding: 0 10px; min-height: 14px;
+      font-size: 10px; font-weight: bold; opacity: 0.55;
+    }}
+    .tab.hot {{ opacity: 1; background: {c['background']}; }}
+    .panel {{
+      background: {c['background']}; color: {c['foreground']};
+      border: 1px solid {c['accent']}; border-radius: 0 0 10px 10px; padding: 10px;
+    }}
+    .title {{ font-weight: bold; }}
+    .dim {{ opacity: 0.65; font-size: 11px; }}
+    .section {{ font-size: 11px; opacity: 0.75; margin-top: 6px; }}
+    .panel button {{
+      background: {c['lighter_bg']}; color: {c['foreground']}; border: none; box-shadow: none;
+      border-radius: 6px; padding: 4px 10px; min-height: 0; min-width: 0;
+    }}
+    .panel button:hover {{ background: alpha({c['accent']}, 0.35); }}
+    .panel button.on, .panel button:checked {{ background: {c['accent']}; color: {c['background']}; }}
+    .panel button.ws {{ padding: 2px 0; min-width: 24px; }}
+    .panel button.danger {{ background: alpha({c['red']}, 0.25); }}
+    .panel button.danger:hover, .panel button.danger.armed {{ background: {c['red']}; color: {c['background']}; }}
+    """
+
+
+# ---------------------------------------------------------------- UI
+class Menu(Gtk.Application):
+    def __init__(self, pid):
+        super().__init__(application_id=None, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.pid = pid
+        self.started = time.time()
+        self.client = None
+        self.monitors = []
+        self.cur_monitor = None
+        self.collapse_id = 0
+        self.armed_id = 0
+        self.theme_gen = None
+        self.css = Gtk.CssProvider()
+        self.updating = False
+
+    # -- setup
+    def do_activate(self):
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.apply_theme()
+        w = self.win = Gtk.Window(application=self)
+        w.add_css_class("avdmenu")
+        w.set_decorated(False)
+        LS.init_for_window(w)
+        LS.set_namespace(w, "army-avd-menu")
+        LS.set_layer(w, LS.Layer.OVERLAY)
+        LS.set_anchor(w, LS.Edge.TOP, True)
+        LS.set_anchor(w, LS.Edge.LEFT, True)
+        LS.set_exclusive_zone(w, -1)
+        LS.set_keyboard_mode(w, LS.KeyboardMode.NONE)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.set_halign(Gtk.Align.START)
+        self.tab = Gtk.Label(label="AVD ▾")
+        self.tab.add_css_class("tab")
+        self.tab.set_halign(Gtk.Align.START)
+        root.append(self.tab)
+        self.panel = self.build_panel()
+        self.panel.set_visible(False)
+        root.append(self.panel)
+        w.set_child(root)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: self.expand())
+        motion.connect("leave", lambda *_: self.schedule_collapse())
+        root.add_controller(motion)
+
+        GLib.timeout_add(POLL_MS, self.poll)
+        GLib.timeout_add_seconds(1, self.tick)
+        self.poll()
+        if os.environ.get("ARMY_AVD_MENU_DEBUG_OPEN"):  # testing: start expanded
+            self.expand()
+
+    def apply_theme(self):
+        try:
+            gen = THEME_GEN.stat().st_mtime
+        except OSError:
+            gen = 0
+        if gen != self.theme_gen:
+            self.theme_gen = gen
+            self.css.load_from_string(css_for(load_colors()))
+
+    def button(self, label, cb, *classes):
+        b = Gtk.Button(label=label)
+        for c in classes:
+            b.add_css_class(c)
+        b.connect("clicked", lambda *_: cb())
+        return b
+
+    def section(self, box, text):
+        l = Gtk.Label(label=text, xalign=0)
+        l.add_css_class("section")
+        box.append(l)
+
+    def build_panel(self):
+        p = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        p.add_css_class("panel")
+        p.set_size_request(250, -1)
+
+        t = Gtk.Label(label="Army Remote Workspace", xalign=0)
+        t.add_css_class("title")
+        p.append(t)
+        self.status = Gtk.Label(label="", xalign=0)
+        self.status.add_css_class("dim")
+        p.append(self.status)
+
+        self.section(p, "View")
+        row = Gtk.Box(spacing=4, homogeneous=True)
+        self.b_windowed = self.button("Windowed", self.windowed)
+        self.b_full = self.button("Fullscreen", self.fullscreen)
+        row.append(self.b_windowed)
+        row.append(self.b_full)
+        p.append(row)
+        row = Gtk.Box(spacing=4, homogeneous=True)
+        self.b_float = self.button("Floating", self.toggle_float)
+        self.b_pin = self.button("Pin to all", self.toggle_pin)
+        row.append(self.b_float)
+        row.append(self.b_pin)
+        p.append(row)
+
+        self.section(p, "Move to workspace")
+        grid = Gtk.Box(spacing=3, homogeneous=True)
+        self.ws_buttons = {}
+        for n in WORKSPACES:
+            b = self.button(str(n), lambda n=n: self.move_ws(n), "ws")
+            self.ws_buttons[n] = b
+            grid.append(b)
+        p.append(grid)
+
+        self.mon_label = Gtk.Label(label="Move to monitor", xalign=0)
+        self.mon_label.add_css_class("section")
+        p.append(self.mon_label)
+        self.mon_box = Gtk.Box(spacing=4, homogeneous=True)
+        p.append(self.mon_box)
+
+        self.section(p, "Session")
+        p.append(self.button("Send Ctrl+Alt+Del", self.send_cad))
+        self.b_close = self.button("Disconnect", self.disconnect, "danger")
+        p.append(self.b_close)
+        return p
+
+    # -- hover
+    def expand(self):
+        if self.collapse_id:
+            GLib.source_remove(self.collapse_id)
+            self.collapse_id = 0
+        self.tab.add_css_class("hot")
+        self.panel.set_visible(True)
+
+    def schedule_collapse(self):
+        if self.collapse_id:
+            GLib.source_remove(self.collapse_id)
+        self.collapse_id = GLib.timeout_add(COLLAPSE_MS, self.collapse)
+
+    def collapse(self):
+        self.collapse_id = 0
+        self.panel.set_visible(False)
+        self.tab.remove_css_class("hot")
+        self.disarm()
+        self.win.set_default_size(1, 1)  # let the layer surface shrink back to the tab
+        return False
+
+    # -- state
+    def find_client(self):
+        cs = hypr_json("clients")
+        mine = [c for c in cs if c.get("pid") == self.pid and c.get("mapped", True)]
+        return mine[0] if mine else None
+
+    def poll(self):
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            self.quit()
+            return False
+        self.apply_theme()
+        self.client = c = self.find_client()
+        self.monitors = mons = hypr_json("monitors")
+        if not c:
+            self.win.set_visible(False)
+            return True
+        mon = next((m for m in mons if m["id"] == c.get("monitor")), None)
+        visible = bool(mon) and (c["workspace"]["id"] == mon["activeWorkspace"]["id"]
+                                 or c["workspace"]["id"] == mon.get("specialWorkspace", {}).get("id"))
+        if not visible:
+            self.win.set_visible(False)
+            return True
+        self.place(c, mon)
+        self.refresh(c, mon)
+        return True
+
+    def place(self, c, mon):
+        gdk_mon = None
+        ml = Gdk.Display.get_default().get_monitors()
+        for i in range(ml.get_n_items()):
+            m = ml.get_item(i)
+            if m.get_connector() == mon["name"]:
+                gdk_mon = m
+        if mon["name"] != self.cur_monitor:
+            self.win.set_visible(False)
+            if gdk_mon:
+                LS.set_monitor(self.win, gdk_mon)
+            self.cur_monitor = mon["name"]
+        LS.set_margin(self.win, LS.Edge.LEFT, max(0, c["at"][0] - mon["x"]))
+        LS.set_margin(self.win, LS.Edge.TOP, max(0, c["at"][1] - mon["y"]))
+        if not self.win.get_visible():
+            self.win.present()
+
+    def refresh(self, c, mon):
+        full = bool(c.get("fullscreen"))
+        for b, on in ((self.b_full, full), (self.b_windowed, not full),
+                      (self.b_float, c.get("floating")), (self.b_pin, c.get("pinned"))):
+            (b.add_css_class if on else b.remove_css_class)("on")
+        self.b_float.set_sensitive(not full)
+        self.b_pin.set_sensitive(bool(c.get("floating")) and not full)
+        cur = c["workspace"]["id"]
+        for n, b in self.ws_buttons.items():
+            (b.add_css_class if n == cur else b.remove_css_class)("on")
+        names = [m["name"] for m in self.monitors]
+        if [b.get_label() for b in self.mon_buttons()] != names:
+            while (ch := self.mon_box.get_first_child()):
+                self.mon_box.remove(ch)
+            for n in names:
+                self.mon_box.append(self.button(n, lambda n=n: self.move_mon(n)))
+        for b in self.mon_buttons():
+            (b.add_css_class if b.get_label() == mon["name"] else b.remove_css_class)("on")
+        multi = len(names) > 1
+        self.mon_label.set_visible(multi)
+        self.mon_box.set_visible(multi)
+
+    def mon_buttons(self):
+        out, ch = [], self.mon_box.get_first_child()
+        while ch:
+            out.append(ch)
+            ch = ch.get_next_sibling()
+        return out
+
+    def tick(self):
+        s = int(time.time() - self.started)
+        self.status.set_label(f"Connected {s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}")
+        return True
+
+    # -- actions
+    def target(self):
+        return f'window = {q("address:" + self.client["address"])}' if self.client else None
+
+    def act(self, lua_fmt, **kw):
+        t = self.target()
+        if t:
+            dispatch(lua_fmt.format(t=t, **kw))
+            GLib.timeout_add(120, lambda: (self.poll(), False)[1])
+
+    def fullscreen(self):
+        self.act('hl.dsp.window.fullscreen({{ mode = "fullscreen", action = "set", {t} }})')
+
+    def windowed(self):
+        self.act('hl.dsp.window.fullscreen({{ mode = "fullscreen", action = "unset", {t} }})')
+
+    def toggle_float(self):
+        self.act('hl.dsp.window.float({{ action = "toggle", {t} }})')
+
+    def toggle_pin(self):
+        self.act('hl.dsp.window.pin({{ {t} }})')
+
+    def move_ws(self, n):
+        self.act('hl.dsp.window.move({{ workspace = {ws}, follow = true, {t} }})', ws=q(n))
+
+    def move_mon(self, name):
+        self.act('hl.dsp.window.move({{ monitor = {m}, {t} }})', m=q(name))
+
+    def send_cad(self):
+        # Ctrl+Alt+Del is handled by the local machine; RDP's equivalent is Ctrl+Alt+End.
+        self.act('hl.dsp.send_shortcut({{ mods = "CTRL ALT", key = "End", {t} }})')
+
+    def disconnect(self):
+        if not self.armed_id:
+            self.b_close.set_label("Click again to disconnect")
+            self.b_close.add_css_class("armed")
+            self.armed_id = GLib.timeout_add(3000, self.armed_timeout)
+            return
+        self.disarm()
+        self.act('hl.dsp.window.close({{ {t} }})')
+
+    def armed_timeout(self):
+        self.armed_id = 0  # this source is finishing; don't remove it in disarm()
+        return self.disarm()
+
+    def disarm(self):
+        if self.armed_id:
+            GLib.source_remove(self.armed_id)
+            self.armed_id = 0
+        self.b_close.set_label("Disconnect")
+        self.b_close.remove_css_class("armed")
+        return False
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        print(__doc__)
+        sys.exit(2)
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        sys.exit(0)  # only Hyprland is supported; run without a menu elsewhere
+    Menu(int(sys.argv[1])).run([])
+
+
+if __name__ == "__main__":
+    main()

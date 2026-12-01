@@ -5,7 +5,10 @@ A small tab sits at the top-left corner of the session window on Hyprland's over
 layer, above fullscreen windows. Hovering it opens the menu. Because the menu is its own
 surface, it works while FreeRDP has grabbed the keyboard (which blocks Hyprland binds).
 
-Usage: army-avd-menu FREERDP_PID
+Usage: army-avd-menu FREERDP_PID [CONTROL_DIR]
+
+CONTROL_DIR (from the launcher) receives an "intent" file (reconnect/disconnect) and may
+hold FreeRDP's keyboard pipe "kbd.fifo" (FreeRDP >= 3.34) for typing text.
 """
 import ctypes
 import json
@@ -13,7 +16,9 @@ import os
 import re
 import socket
 import subprocess
+import stat
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -61,6 +66,25 @@ def hypr_json(what):
         return []
 
 
+def hypr_batch(luas):
+    """Send several dispatches in one IPC round trip. Returns True if all succeeded."""
+    path = _sock_path()
+    if not path:
+        return False
+    payload = "[[BATCH]]" + ";".join(f"dispatch {l}" for l in luas)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(path)
+            s.sendall(payload.encode())
+            out = b""
+            while chunk := s.recv(65536):
+                out += chunk
+        return b"error" not in out.lower()
+    except OSError:
+        return False
+
+
 def dispatch(lua):
     subprocess.run(["hyprctl", "dispatch", lua], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -73,6 +97,39 @@ def q(s):
     if not SAFE.match(s):
         raise ValueError(f"unsafe value for Hyprland: {s!r}")
     return f'"{s}"'
+
+
+# ---------------------------------------------------------------- typing
+# US-layout key for each character. The session also assumes a US layout.
+BASE_KEYS = {"`": "grave", "-": "minus", "=": "equal", "[": "bracketleft", "]": "bracketright",
+             "\\": "backslash", ";": "semicolon", "'": "apostrophe", ",": "comma", ".": "period",
+             "/": "slash", " ": "space", "\n": "Return", "\t": "Tab"}
+SHIFT_KEYS = {"~": "grave", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+              "*": "8", "(": "9", ")": "0", "_": "minus", "+": "equal", "{": "bracketleft",
+              "}": "bracketright", "|": "backslash", ":": "semicolon", '"': "apostrophe",
+              "<": "comma", ">": "period", "?": "slash"}
+MAX_TYPE = 10000
+
+
+def key_for(ch):
+    """(key name, needs shift) for a character, or (None, False) if it can't be typed."""
+    if ch.isascii() and ch.isalpha():
+        return ch.lower(), ch.isupper()
+    if ch.isascii() and ch.isdigit():
+        return ch, False
+    if ch in BASE_KEYS:
+        return BASE_KEYS[ch], False
+    if ch in SHIFT_KEYS:
+        return SHIFT_KEYS[ch], True
+    return None, False
+
+
+def read_clipboard():
+    try:
+        r = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=3)
+        return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 # ---------------------------------------------------------------- theme
@@ -121,15 +178,17 @@ def css_for(c):
 
 # ---------------------------------------------------------------- UI
 class Menu(Gtk.Application):
-    def __init__(self, pid):
+    def __init__(self, pid, ctl):
         super().__init__(application_id=None, flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.pid = pid
+        self.ctl = ctl
+        self.typing = None  # threading.Event to stop the current typing job
+        self.armed = {}     # button -> (timeout id, normal label)
         self.started = time.time()
         self.client = None
         self.monitors = []
         self.cur_monitor = None
         self.collapse_id = 0
-        self.armed_id = 0
         self.theme_gen = None
         self.css = Gtk.CssProvider()
         self.updating = False
@@ -235,9 +294,20 @@ class Menu(Gtk.Application):
         p.append(self.mon_box)
 
         self.section(p, "Session")
+        self.b_type = self.button("Type clipboard", self.type_clipboard)
+        self.b_type.set_tooltip_text("Types the clipboard text as keystrokes, for places where paste is blocked")
+        p.append(self.b_type)
         p.append(self.button("Send Ctrl+Alt+Del", self.send_cad))
+        row = Gtk.Box(spacing=4, homogeneous=True)
+        self.b_reconnect = self.button("Reconnect", self.reconnect)
         self.b_close = self.button("Disconnect", self.disconnect, "danger")
-        p.append(self.b_close)
+        row.append(self.b_reconnect)
+        row.append(self.b_close)
+        p.append(row)
+        self.note = Gtk.Label(label="", xalign=0, wrap=True, max_width_chars=34)
+        self.note.add_css_class("dim")
+        self.note.set_visible(False)
+        p.append(self.note)
         return p
 
     # -- hover
@@ -257,7 +327,8 @@ class Menu(Gtk.Application):
         self.collapse_id = 0
         self.panel.set_visible(False)
         self.tab.remove_css_class("hot")
-        self.disarm()
+        for b in list(self.armed):
+            self.disarm(b)
         self.win.set_default_size(1, 1)  # let the layer surface shrink back to the tab
         return False
 
@@ -372,35 +443,139 @@ class Menu(Gtk.Application):
         # Ctrl+Alt+Del is handled by the local machine; RDP's equivalent is Ctrl+Alt+End.
         self.act('hl.dsp.send_shortcut({{ mods = "CTRL ALT", key = "End", {t} }})')
 
-    def disconnect(self):
-        if not self.armed_id:
-            self.b_close.set_label("Click again to disconnect")
-            self.b_close.add_css_class("armed")
-            self.armed_id = GLib.timeout_add(3000, self.armed_timeout)
-            return
-        self.disarm()
-        self.act('hl.dsp.window.close({{ {t} }})')
-
-    def armed_timeout(self):
-        self.armed_id = 0  # this source is finishing; don't remove it in disarm()
-        return self.disarm()
-
-    def disarm(self):
-        if self.armed_id:
-            GLib.source_remove(self.armed_id)
-            self.armed_id = 0
-        self.b_close.set_label("Disconnect")
-        self.b_close.remove_css_class("armed")
+    # -- two-click confirmation for actions that end the session
+    def confirm(self, b, prompt):
+        """Return True on the second click within 3 s; the first click arms the button."""
+        if b in self.armed:
+            self.disarm(b)
+            return True
+        normal = b.get_label()
+        b.set_label(prompt)
+        b.add_css_class("armed")
+        self.armed[b] = (GLib.timeout_add(3000, self.armed_timeout, b), normal)
         return False
 
+    def armed_timeout(self, b):
+        if b in self.armed:
+            self.armed[b] = (0, self.armed[b][1])  # this source is finishing
+        self.disarm(b)
+        return False
+
+    def disarm(self, b):
+        sid, normal = self.armed.pop(b, (0, None))
+        if sid:
+            GLib.source_remove(sid)
+        if normal is not None:
+            b.set_label(normal)
+        b.remove_css_class("armed")
+
+    def end_session(self, intent):
+        try:
+            fd = os.open(os.path.join(self.ctl, "intent"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(intent)
+        except (OSError, TypeError):
+            pass
+        self.act('hl.dsp.window.close({{ {t} }})')
+
+    def disconnect(self):
+        if self.confirm(self.b_close, "Confirm disconnect"):
+            self.end_session("disconnect")
+
+    def reconnect(self):
+        if self.confirm(self.b_reconnect, "Confirm reconnect"):
+            self.end_session("reconnect")
+
+    # -- type clipboard
+    def show_note(self, text):
+        self.note.set_label(text)
+        self.note.set_visible(bool(text))
+        return False
+
+    def type_clipboard(self):
+        if self.typing:  # second click stops the job
+            self.typing.set()
+            return
+        if not self.client:
+            return
+        text = read_clipboard().replace("\r\n", "\n")
+        if not text:
+            self.show_note("The clipboard has no text.")
+            return
+        if len(text) > MAX_TYPE:
+            self.show_note(f"Clipboard is too long to type ({len(text)} characters; limit {MAX_TYPE}).")
+            return
+        pipe = os.path.join(self.ctl, "kbd.fifo") if self.ctl else None
+        use_pipe = bool(pipe) and os.path.exists(pipe) and stat.S_ISFIFO(os.stat(pipe).st_mode)
+        stop = self.typing = threading.Event()
+        self.b_type.add_css_class("on")
+        target = self.client["address"]
+        threading.Thread(target=self.type_worker, args=(text, use_pipe, pipe, target, stop), daemon=True).start()
+
+    def type_worker(self, text, use_pipe, pipe, address, stop):
+        total, done, skipped, error = len(text), 0, 0, None
+        if use_pipe:
+            # FreeRDP >= 3.34: it types Unicode itself, independent of keyboard layout.
+            try:
+                fd = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+                with os.fdopen(fd, "wb", buffering=0) as f:
+                    for i in range(0, total, 32):
+                        if stop.is_set():
+                            break
+                        f.write(text[i:i + 32].encode())
+                        done = min(total, i + 32)
+                        GLib.idle_add(self.b_type.set_label, f"Typing… {done * 100 // total}% (stop)")
+                        time.sleep(0.4)  # FreeRDP paces at ~10 ms per character
+            except OSError as e:
+                error = f"Keyboard pipe failed: {e.strerror}"
+        else:
+            win = f'window = "address:{address}"'
+            for ch in text:
+                if stop.is_set():
+                    break
+                key, shift = key_for(ch)
+                if not key:
+                    skipped += 1
+                    continue
+                # Shift goes both as the modifier state on the key event (Wayland clients) and
+                # as its own key press (FreeRDP forwards physical keys to the session).
+                mods = "SHIFT" if shift else ""
+                ev = lambda k, st, md: (f'hl.dsp.send_key_state({{ mods = "{md}", key = "{k}", '
+                                        f'state = "{st}", {win} }})')
+                seq = [ev(key, "down", mods), ev(key, "up", mods)]
+                if shift:
+                    seq = [ev("Shift_L", "down", "")] + seq + [ev("Shift_L", "up", "")]
+                if not hypr_batch(seq):
+                    error = "Hyprland refused the key events (did the session window close?)"
+                    break
+                done += 1
+                if done % 20 == 0:
+                    GLib.idle_add(self.b_type.set_label, f"Typing… {done * 100 // total}% (stop)")
+                time.sleep(0.012)
+        GLib.idle_add(self.type_finished, total, done, skipped, error, stop.is_set())
+
+    def type_finished(self, total, done, skipped, error, stopped):
+        self.typing = None
+        self.b_type.set_label("Type clipboard")
+        self.b_type.remove_css_class("on")
+        if error:
+            self.show_note(error)
+        elif stopped:
+            self.show_note(f"Stopped after {done} of {total} characters.")
+        elif skipped:
+            self.show_note(f"Typed {done} characters; skipped {skipped} that aren't on a US keyboard.")
+        else:
+            self.show_note(f"Typed {done} characters.")
+        GLib.timeout_add_seconds(6, self.show_note, "")
+        return False
 
 def main():
-    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+    if len(sys.argv) not in (2, 3) or not sys.argv[1].isdigit():
         print(__doc__)
         sys.exit(2)
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         sys.exit(0)  # only Hyprland is supported; run without a menu elsewhere
-    Menu(int(sys.argv[1])).run([])
+    Menu(int(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None).run([])
 
 
 if __name__ == "__main__":

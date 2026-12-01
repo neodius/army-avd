@@ -1,12 +1,12 @@
 # Maintainer: neodius
 pkgname=army-avd
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Unofficial Linux launcher for Army Remote Workspace (AVD on Azure Government) with CAC passthrough"
 url='https://github.com/neodius/army-avd'
 arch=('any')
 license=('MIT')
-depends=('python' 'freerdp>=2:3.16' 'pcsclite' 'ccid' 'opensc' 'nss' 'libnotify' 'zenity' 'python-gobject' 'gtk4' 'gtk4-layer-shell')
+depends=('python' 'freerdp>=2:3.16' 'pcsclite' 'ccid' 'opensc' 'nss' 'libnotify' 'zenity' 'python-gobject' 'gtk4' 'gtk4-layer-shell' 'wl-clipboard')
 optdepends=('hyprland: auto-hiding session menu'
             'google-chrome: CAC sign-in window (or chromium)'
             'chromium: CAC sign-in window')

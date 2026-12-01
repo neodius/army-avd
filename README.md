@@ -18,7 +18,7 @@ Microsoft ships no Windows App for Linux, and the browser web client cannot redi
 - Arch Linux (built and tested on Omarchy / Hyprland)
 - `freerdp` ≥ 3.16 built with `WITH_AAD` and `WITH_PCSC` (Arch's `extra/freerdp` is)
 - `pcsclite`, `ccid`, `opensc`, `nss`, a CAC reader, and `pcscd.socket` enabled
-- `python-gobject`, `gtk4`, `gtk4-layer-shell` for the session menu (Hyprland)
+- `python-gobject`, `gtk4`, `gtk4-layer-shell`, `wl-clipboard` for the session menu (Hyprland)
 - Native Google Chrome or Chromium (not Flatpak/Snap) with OpenSC registered in NSS:
   ```bash
   modutil -dbdir sql:$HOME/.pki/nssdb -add OpenSC -libfile /usr/lib/opensc-pkcs11.so
@@ -58,10 +58,17 @@ While connected, a small **AVD ▾** tab sits at the top-left corner of the sess
 - **Windowed / Fullscreen**: switch view (works even while the session has grabbed the keyboard, which blocks Hyprland shortcuts)
 - **Floating / Pin to all**: float the window, and pin a floating window to every workspace
 - **Move to workspace 1–9**, and **Move to monitor** when more than one is connected
+- **Type clipboard**: types the local clipboard text into the session as keystrokes, for login screens and fields that block paste. Click again to stop. Limited to 10,000 characters.
 - **Send Ctrl+Alt+Del**: sends Ctrl+Alt+End, RDP's equivalent
-- **Disconnect**: click twice to confirm
+- **Reconnect** / **Disconnect**: click twice to confirm
 
 The menu runs on Hyprland's overlay layer, follows the Omarchy theme live, hides when the session window isn't on screen, and exits with the session. Set `ARMY_AVD_NO_MENU=1` to turn it off.
+
+**Typing** uses FreeRDP's keyboard pipe (`/kbd:pipe`) when FreeRDP is 3.34 or newer, which types any Unicode text whatever the keyboard layout. On older FreeRDP it sends US-layout key presses through Hyprland, so it handles ASCII only (other characters are skipped and counted) and assumes a US layout on both ends.
+
+### Reconnecting
+
+If the session drops (network loss, server disconnect, idle timeout, session opened elsewhere), you're asked whether to reconnect. Closing the window, **Disconnect** in the menu, or signing out of Windows just ends the session. **Reconnect** in the menu restarts the session immediately. Each new connection may ask for your CAC PIN again.
 
 | Command | What it does |
 |---|---|
@@ -70,7 +77,7 @@ The menu runs on Hyprland's overlay layer, follows the Omarchy theme live, hides
 | `army-avd doctor` | Check reader, card, FreeRDP build, browser, profile |
 | `army-avd webclient` | Open the Azure Government web client |
 
-Extra FreeRDP arguments go one per line in `~/.config/army-avd/freerdp-args`. A `/azure:` or `/cert:` line there replaces the built-in one. The last session's log is `~/.local/state/army-avd/last.log`.
+Extra FreeRDP arguments go one per line in `~/.config/army-avd/freerdp-args`. A `/azure:` or `/cert:` line there replaces the built-in one. The log of the last run (all reconnects included) is `~/.local/state/army-avd/last.log`.
 
 ## Troubleshooting
 
